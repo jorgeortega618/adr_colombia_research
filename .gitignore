@@ -1,0 +1,7 @@
+__pycache__/
+.ipynb_checkpoints/
+*.pyc
+~$*.docx
+.quarto-cache/
+.xdg-cache/
+.xdg-config/
