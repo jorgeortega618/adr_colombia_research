@@ -1,6 +1,6 @@
 """Robustness checks around the baseline analysis.
 
-Three questions, each answered with a table:
+Five questions, each answered with a table:
 
 1. Two-factor rolling exposure: does the rolling S&P 500 beta change when USD/COP
    enters the rolling regression, and across window lengths?
@@ -9,6 +9,12 @@ Three questions, each answered with a table:
 3. Volatility specification: does the BIC choice survive a wider set of variance
    models, an AR(1) term in the mean and other innovation distributions, and does
    any candidate remove the remaining ARCH effects?
+
+4. Exchange-rate timing: how does the USD/COP coefficient change with the dating
+   of the quote, with adjacent sessions added, and at weekly frequency?
+5. Stability: does a sup-F test reject constant coefficients in the return
+   regression itself (not in a rolling statistic), with and without the sessions
+   of the 2020 crash, and how do the coefficients differ before and after it?
 
 Nothing here feeds the baseline tables; the baseline stays as reported.
 """
@@ -35,6 +41,8 @@ from .pipeline import (
     BREAK_JUMP,
     EXOG_COLUMNS,
     FIGURE_DPI,
+    FX_LEAD,
+    align_exchange_rate,
     PRICE_COLUMNS,
     compute_log_returns,
     get_param,
@@ -62,6 +70,10 @@ VARIANCE_SPECS = (
 )
 DISTRIBUTIONS = ("normal", "t", "ged")
 MEAN_LAGS = (0, 1)
+# The sell-off that began on 24 February 2020 and the weeks that followed, until the end of April.
+CRASH_WINDOW = ("2020-02-24", "2020-04-30")
+# Variance model selected by BIC in the baseline, used for the AR(1) comparison.
+SELECTED_VARIANCE = {"EC": "GARCH", "AVAL": "EGARCH", "CIB": "GARCH"}
 
 
 # ---------------------------------------------------------------- returns and windows
@@ -279,6 +291,191 @@ def grid_highlights(grid: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+# ---------------------------------------------------------------- 4. exchange-rate timing
+def _garch_t(y: pd.Series, x: pd.DataFrame):
+    return arch_model(y, x=x, mean="ARX", lags=0, vol="GARCH", p=1, q=1, dist="t", rescale=False).fit(
+        disp="off", show_warning=False, options={"maxiter": 5000}
+    )
+
+
+def fx_timing_specifications(raw_prices: pd.DataFrame, fx_lead: int = FX_LEAD) -> pd.DataFrame:
+    """USD/COP coefficient under four treatments of the quote's timing.
+
+    All rows use the same variance model, GARCH(1,1) with Student-t innovations,
+    so that only the mean equation changes. ``adjacent`` adds the USD/COP returns
+    of the previous and following sessions to the aligned one and reports the sum
+    of the three coefficients with its standard error (Dimson, 1979).
+    """
+    same_day = returns_in_percent(compute_log_returns(raw_prices))
+    aligned_prices = align_exchange_rate(raw_prices, fx_lead)
+    aligned = returns_in_percent(compute_log_returns(aligned_prices))
+    adjacent = aligned.assign(FX_prev=aligned["USD_COP"].shift(1), FX_next=aligned["USD_COP"].shift(-1)).dropna()
+    weekly = returns_in_percent(weekly_log_returns(aligned_prices))
+
+    designs = [
+        ("daily, quote dated the same day", same_day, ["USD_COP"]),
+        ("daily, quote aligned (baseline)", aligned, ["USD_COP"]),
+        ("daily, aligned plus adjacent sessions", adjacent, ["FX_prev", "USD_COP", "FX_next"]),
+        ("weekly, quote aligned", weekly, ["USD_COP"]),
+    ]
+    rows = []
+    for adr in ADR_COLUMNS:
+        for label, data, fx_columns in designs:
+            result = _garch_t(data[adr], data[["SP500"] + fx_columns])
+            ones = np.array([1.0 if name in fx_columns else 0.0 for name in result.params.index])
+            gamma = float(ones @ result.params.to_numpy())
+            gamma_se = float(np.sqrt(ones @ result.param_cov.to_numpy() @ ones))
+            rows.append(
+                {
+                    "ADR": adr,
+                    "specification": label,
+                    "n_obs": int(result.nobs),
+                    "SP500_beta": float(result.params["SP500"]),
+                    "SP500_se": float(result.std_err["SP500"]),
+                    "USD_COP_gamma": gamma,
+                    "USD_COP_se": gamma_se,
+                    "BIC": float(result.bic),
+                    "persistence": persistence(result, "GARCH"),
+                    **ljung_box_arch_tests(result),
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+# ---------------------------------------------------------------- 5. stability of the return regression
+def _sup_f(y: np.ndarray, design: np.ndarray, trim: float) -> tuple[float, int]:
+    n, k = design.shape
+    xx = np.einsum("ti,tj->tij", design, design).cumsum(axis=0)
+    xy = (design * y[:, None]).cumsum(axis=0)
+    yy = float(y @ y)
+    ssr_full = yy - xy[-1] @ np.linalg.solve(xx[-1], xy[-1])
+    best, where = -np.inf, -1
+    for t in range(int(np.floor(trim * n)), int(np.ceil((1 - trim) * n))):
+        xx2, xy2 = xx[-1] - xx[t - 1], xy[-1] - xy[t - 1]
+        ssr_split = yy - xy[t - 1] @ np.linalg.solve(xx[t - 1], xy[t - 1]) - xy2 @ np.linalg.solve(xx2, xy2)
+        f_stat = (ssr_full - ssr_split) / k / (ssr_split / (n - 2 * k))
+        if f_stat > best:
+            best, where = f_stat, t
+    return float(best), where
+
+
+def stability_tests(returns_pct: pd.DataFrame, trim: float = 0.15, replications: int = 999, seed: int = 20260127) -> pd.DataFrame:
+    """Sup-F test of constant coefficients in r_i = a + b r_SP500 + c r_USDCOP + u.
+
+    The statistic is the largest Chow F over all break dates in the central
+    ``1 - 2 * trim`` of the sample (Andrews, 1993). Its p-value comes from the
+    heteroskedasticity-robust fixed-regressor bootstrap of Hansen (2000): the OLS
+    residuals are multiplied by standard normal draws and the statistic is
+    recomputed on the same regressors.
+    """
+    rng = np.random.default_rng(seed)
+    design = np.column_stack([np.ones(len(returns_pct)), returns_pct["SP500"].to_numpy(), returns_pct["USD_COP"].to_numpy()])
+    rows = []
+    for adr in ADR_COLUMNS:
+        y = returns_pct[adr].to_numpy()
+        statistic, split = _sup_f(y, design, trim)
+        residuals = y - design @ np.linalg.lstsq(design, y, rcond=None)[0]
+        draws = np.array([_sup_f(residuals * rng.standard_normal(len(y)), design, trim)[0] for _ in range(replications)])
+        before = np.linalg.lstsq(design[:split], y[:split], rcond=None)[0]
+        after = np.linalg.lstsq(design[split:], y[split:], rcond=None)[0]
+        rows.append(
+            {
+                "ADR": adr,
+                "sup_F": statistic,
+                "bootstrap_p": float((1 + (draws >= statistic).sum()) / (replications + 1)),
+                "bootstrap_critical_5pct": float(np.quantile(draws, 0.95)),
+                "bootstrap_critical_1pct": float(np.quantile(draws, 0.99)),
+                "date_of_max": returns_pct["Date"].iloc[split].date().isoformat(),
+                "beta_before": float(before[1]),
+                "beta_after": float(after[1]),
+                "gamma_before": float(before[2]),
+                "gamma_after": float(after[2]),
+                "n_obs": int(len(y)),
+                "trim": trim,
+                "replications": replications,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def stability_with_and_without_crash(returns_pct: pd.DataFrame, crash=None, **kwargs) -> pd.DataFrame:
+    """Sup-F test on the full sample and on the sample without the sessions of the 2020 crash."""
+    crash = crash or CRASH_WINDOW
+    dates = pd.to_datetime(returns_pct["Date"])
+    outside = ~((dates >= crash[0]) & (dates <= crash[1]))
+    full = stability_tests(returns_pct, **kwargs)
+    full.insert(1, "sample", "full")
+    reduced = stability_tests(returns_pct[outside].reset_index(drop=True), **kwargs)
+    reduced.insert(1, "sample", f"without {crash[0]} to {crash[1]}")
+    return pd.concat([full, reduced], ignore_index=True)
+
+
+def subperiod_coefficients(returns_pct: pd.DataFrame, crash=None) -> pd.DataFrame:
+    """OLS estimates of r_i = a + b r_SP500 + c r_USDCOP + u before, during and after the 2020 crash.
+
+    Standard errors are heteroskedasticity-robust (HC1).
+    """
+    crash = crash or CRASH_WINDOW
+    dates = pd.to_datetime(returns_pct["Date"])
+    periods = [
+        ("before the crash", dates < crash[0]),
+        ("crash", (dates >= crash[0]) & (dates <= crash[1])),
+        ("after the crash", dates > crash[1]),
+        ("full sample", pd.Series(True, index=returns_pct.index)),
+        ("full sample without the crash", ~((dates >= crash[0]) & (dates <= crash[1]))),
+    ]
+    rows = []
+    for label, mask in periods:
+        block = returns_pct[mask.to_numpy()]
+        design = sm.add_constant(block[["SP500", "USD_COP"]])
+        for adr in ADR_COLUMNS:
+            fit = sm.OLS(block[adr], design).fit(cov_type="HC1")
+            rows.append(
+                {
+                    "ADR": adr,
+                    "period": label,
+                    "first_date": pd.to_datetime(block["Date"]).iloc[0].date().isoformat(),
+                    "last_date": pd.to_datetime(block["Date"]).iloc[-1].date().isoformat(),
+                    "n_obs": int(len(block)),
+                    "SP500_beta": float(fit.params["SP500"]),
+                    "SP500_se": float(fit.bse["SP500"]),
+                    "USD_COP_gamma": float(fit.params["USD_COP"]),
+                    "USD_COP_se": float(fit.bse["USD_COP"]),
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def ar1_common_sample(returns_pct: pd.DataFrame, selected: dict[str, str] | None = None) -> pd.DataFrame:
+    """Selected variance model with and without an AR(1) term, both on the sample that the lag leaves."""
+    selected = selected or SELECTED_VARIANCE
+    x = returns_pct[["SP500", "USD_COP"]]
+    rows = []
+    for adr in ADR_COLUMNS:
+        vol = selected[adr]
+        fits = {
+            0: arch_model(returns_pct[adr].iloc[1:], x=x.iloc[1:], mean="ARX", lags=0, vol=vol, p=1, o=0, q=1, dist="t").fit(disp="off"),
+            1: arch_model(returns_pct[adr], x=x, mean="ARX", lags=1, vol=vol, p=1, o=0, q=1, dist="t").fit(disp="off"),
+        }
+        ar_name = [name for name in fits[1].params.index if name.endswith("[1]") and not name.startswith(("alpha", "beta", "gamma"))][0]
+        for lags, fit in fits.items():
+            tests = ljung_box_arch_tests(fit)
+            rows.append(
+                {
+                    "ADR": adr,
+                    "Model": vol,
+                    "mean_ar_lags": lags,
+                    "n_obs": int(fit.nobs),
+                    "LogLik": float(fit.loglikelihood),
+                    "BIC": float(fit.bic),
+                    "ar1": float(fit.params[ar_name]) if lags else np.nan,
+                    "ar1_se": float(fit.std_err[ar_name]) if lags else np.nan,
+                    **tests,
+                }
+            )
+    return pd.DataFrame(rows)
+
+
 # ---------------------------------------------------------------- figures
 def save_rolling_figure(rolling: pd.DataFrame, consensus: pd.DataFrame, window: int, cost: str, jump: int, figure_path: Path) -> None:
     figure, axes = plt.subplots(2, len(ADR_COLUMNS), figsize=(15, 7), sharex=True)
@@ -308,6 +505,7 @@ def run_robustness(
     daily_windows=DAILY_WINDOWS,
     penalties=PENALTIES,
     alternative_cost: str | None = "rbf",
+    fx_lead: int = FX_LEAD,
 ) -> dict:
     """Write the robustness tables and figure under ``output_dir``.
 
@@ -321,7 +519,8 @@ def run_robustness(
     tables_dir.mkdir(parents=True, exist_ok=True)
     figures_dir.mkdir(parents=True, exist_ok=True)
 
-    price_data = load_price_data(data_path)
+    raw_prices = load_price_data(data_path)
+    price_data = align_exchange_rate(raw_prices, fx_lead)
     returns = compute_log_returns(price_data) if freq == "daily" else weekly_log_returns(price_data)
     windows = windows_for_frequency(daily_windows, freq)
 
@@ -339,6 +538,9 @@ def run_robustness(
     consensus = consensus_breaks(sensitivity)
     grid = volatility_grid(returns_in_percent(returns))
     highlights = grid_highlights(grid)
+    fx_timing = fx_timing_specifications(raw_prices, fx_lead)
+    stability = stability_with_and_without_crash(returns_in_percent(returns))
+    subperiods = subperiod_coefficients(returns_in_percent(returns))
 
     save_table(summary_table, tables_dir / "rolling_two_factor_summary.csv")
     save_table(rolling, tables_dir / "rolling_two_factor.csv")
@@ -346,11 +548,17 @@ def run_robustness(
     save_table(consensus, tables_dir / "break_consensus.csv")
     save_table(grid, tables_dir / "volatility_grid.csv")
     save_table(highlights, tables_dir / "volatility_grid_highlights.csv")
+    save_table(fx_timing, tables_dir / "fx_timing_specifications.csv")
+    save_table(stability, tables_dir / "stability_tests.csv")
+    save_table(subperiods, tables_dir / "subperiod_coefficients.csv")
+    if freq == "daily":
+        save_table(ar1_common_sample(returns_in_percent(returns)), tables_dir / "ar1_common_sample.csv")
 
     save_rolling_figure(rolling, consensus, middle_window, BREAK_COST, BREAK_JUMP, figures_dir / "rolling_two_factor_breaks.png")
 
     summary = {
         "frequency": freq,
+        "fx_lead": fx_lead,
         "observations": int(len(returns)),
         "windows": windows,
         "penalties": list(penalties),

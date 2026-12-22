@@ -1,6 +1,8 @@
 """Baseline analysis: the specification reported in the manuscript.
 
-Daily log returns, ARX mean (constant + S&P 500 + USD/COP, no AR lags),
+Daily log returns, mean equation with a constant, the S&P 500 return and the
+USD/COP return (no AR lags; the exchange rate is aligned by one session, see
+``align_exchange_rate``),
 GARCH(1,1) / EGARCH(1,1) / GJR-GARCH(1,1) with Student-t innovations, selection
 by BIC, 252-day rolling correlation and beta against the S&P 500, and PELT
 breakpoints on EC's rolling beta.
@@ -39,6 +41,7 @@ DATE_FORMAT = "%d/%m/%Y"
 BREAK_COST = "l2"
 BREAK_PENALTY = 10
 BREAK_JUMP = 5  # ruptures default: candidate break points lie on a 5-observation grid
+FX_LEAD = 1  # sessions by which the Yahoo USD/COP quote trails the NYSE close
 FIGURE_DPI = 300
 
 
@@ -89,6 +92,34 @@ def validate_price_data(df: pd.DataFrame) -> None:
 
     if problems:
         raise ValueError("Price data failed validation: " + "; ".join(problems))
+
+
+def align_exchange_rate(df: pd.DataFrame, lead: int = FX_LEAD) -> pd.DataFrame:
+    """Pair each NYSE close with the USD/COP quote dated ``lead`` sessions later.
+
+    In the Yahoo Finance file the USD/COP quote dated t does not yet reflect the
+    information in the NYSE close of t: the S&P 500 return of day t is
+    uncorrelated with the USD/COP return dated t (-0.00) and correlated with the
+    one dated t+1 (-0.25), and the same holds for the three ADRs (see
+    ``fx_timing_table``). The last ``lead`` rows are dropped.
+    """
+    if lead == 0:
+        return df.copy()
+    aligned = df.copy()
+    aligned["COP=X"] = aligned["COP=X"].shift(-lead)
+    return aligned.iloc[:-lead].reset_index(drop=True)
+
+
+def fx_timing_table(raw_prices: pd.DataFrame, max_shift: int = 2) -> pd.DataFrame:
+    """Correlation of each return with the USD/COP return dated k sessions later (k < 0: earlier)."""
+    returns = compute_log_returns(raw_prices)
+    rows = []
+    for series in ADR_COLUMNS + ["SP500"]:
+        row = {"series": series}
+        for shift in range(-max_shift, max_shift + 1):
+            row[f"usd_cop_dated_t{shift:+d}"] = float(returns[series].corr(returns["USD_COP"].shift(-shift)))
+        rows.append(row)
+    return pd.DataFrame(rows)
 
 
 def build_quality_checks(df: pd.DataFrame) -> pd.DataFrame:
@@ -206,6 +237,11 @@ def get_pvalue(result, name: str) -> float:
     return float(result.pvalues[name]) if name in result.pvalues.index else np.nan
 
 
+def get_std_err(result, name: str) -> float:
+    """Robust (Bollerslev-Wooldridge) standard error, the default of ``arch``."""
+    return float(result.std_err[name]) if name in result.std_err.index else np.nan
+
+
 def persistence(result, model_name: str) -> float:
     """Volatility persistence of a fitted (1,1) model.
 
@@ -287,6 +323,14 @@ def compare_models(results: dict[tuple[str, str], object]) -> pd.DataFrame:
                 "omega_pval": get_pvalue(result, "omega"),
                 "alpha1_pval": get_pvalue(result, "alpha[1]"),
                 "beta1_pval": get_pvalue(result, "beta[1]"),
+                "Const_se": get_std_err(result, "Const"),
+                "SP500_se": get_std_err(result, "SP500"),
+                "USD_COP_se": get_std_err(result, "USD_COP"),
+                "omega_se": get_std_err(result, "omega"),
+                "alpha1_se": get_std_err(result, "alpha[1]"),
+                "beta1_se": get_std_err(result, "beta[1]"),
+                "nu_se": get_std_err(result, "nu"),
+                "n_obs": int(result.nobs),
             }
         )
 
@@ -508,14 +552,16 @@ def write_summary(summary: dict, path: Path) -> None:
     path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
 
-def run_pipeline(data_path: Path, output_dir: Path) -> dict:
+def run_pipeline(data_path: Path, output_dir: Path, fx_lead: int = FX_LEAD) -> dict:
     tables_dir = output_dir / "tables"
     figures_dir = output_dir / "figures"
     tables_dir.mkdir(parents=True, exist_ok=True)
     figures_dir.mkdir(parents=True, exist_ok=True)
 
-    price_data = load_price_data(data_path)
-    quality_checks = build_quality_checks(price_data)
+    raw_prices = load_price_data(data_path)
+    quality_checks = build_quality_checks(raw_prices)
+    fx_timing = fx_timing_table(raw_prices)
+    price_data = align_exchange_rate(raw_prices, fx_lead)
     returns = compute_log_returns(price_data)
     descriptive = descriptive_statistics(returns)
     adf_results = run_adf_tests(returns)
@@ -529,7 +575,13 @@ def run_pipeline(data_path: Path, output_dir: Path) -> dict:
     ec_breaks = detect_breaks(rolling_beta[BREAK_ADR], rolling_beta["Date"])
     summary = build_summary(price_data, returns, adf_results, best_models, diagnostics, ec_breaks)
 
+    summary["fx_lead"] = fx_lead
+    # "price_rows" counts the rows left after the alignment; the file itself has these:
+    summary["sample"]["file_price_rows"] = int(len(raw_prices))
+    summary["sample"]["file_end_date"] = raw_prices["Date"].max().date().isoformat()
+
     save_table(quality_checks, tables_dir / "quality_checks.csv")
+    save_table(fx_timing, tables_dir / "fx_timing.csv")
     save_table(descriptive, tables_dir / "descriptive_stats.csv")
     save_table(adf_results, tables_dir / "adf_results.csv")
     save_table(baseline_summary, tables_dir / "baseline_garch_params.csv")
