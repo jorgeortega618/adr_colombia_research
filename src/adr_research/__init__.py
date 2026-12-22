@@ -1,3 +1,6 @@
-from .pipeline import run_pipeline
+"""Colombian NYSE ADRs: conditional volatility, dynamic dependence and structural breaks."""
 
-__all__ = ["run_pipeline"]
+from .pipeline import run_pipeline
+from .robustness import run_robustness
+
+__all__ = ["run_pipeline", "run_robustness"]

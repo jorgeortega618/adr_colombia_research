@@ -1,6 +1,19 @@
+"""Baseline analysis: the specification reported in the manuscript.
+
+Daily log returns, ARX mean (constant + S&P 500 + USD/COP, no AR lags),
+GARCH(1,1) / EGARCH(1,1) / GJR-GARCH(1,1) with Student-t innovations, selection
+by BIC, 252-day rolling correlation and beta against the S&P 500, and PELT
+breakpoints on EC's rolling beta.
+
+The EGARCH candidate is the symmetric form (no leverage term, ``o=0``), as in the
+notebook submitted with the manuscript. The leverage form is estimated in
+``adr_research.robustness``.
+"""
+
 from __future__ import annotations
 
 import json
+import warnings
 from pathlib import Path
 
 import matplotlib
@@ -22,10 +35,20 @@ RETURN_COLUMNS = ADR_COLUMNS + ["SP500", "USD_COP"]
 EXOG_COLUMNS = ["SP500", "USD_COP"]
 BREAK_ADR = "EC"
 ROLLING_WINDOW = 252
+DATE_FORMAT = "%d/%m/%Y"
+BREAK_COST = "l2"
+BREAK_PENALTY = 10
+BREAK_JUMP = 5  # ruptures default: candidate break points lie on a 5-observation grid
+FIGURE_DPI = 300
 
 
-def load_price_data(csv_path: Path) -> pd.DataFrame:
-    df = pd.read_csv(csv_path, sep=";")
+def load_price_data(csv_path: Path, validate: bool = True) -> pd.DataFrame:
+    """Read the semicolon-separated price file (dates as dd/mm/yyyy).
+
+    With ``validate=True`` (default) the run stops on missing values, duplicate
+    dates or non-positive prices instead of silently dropping observations.
+    """
+    df = pd.read_csv(csv_path, sep=";", dtype=str)
     df.columns = [column.strip() for column in df.columns]
 
     expected_columns = ["Date"] + PRICE_COLUMNS
@@ -33,18 +56,39 @@ def load_price_data(csv_path: Path) -> pd.DataFrame:
     if missing:
         raise ValueError(f"Missing expected columns: {missing}")
 
-    df["Date"] = pd.to_datetime(df["Date"], dayfirst=True, errors="raise")
+    df = df[expected_columns].copy()
+    df["Date"] = pd.to_datetime(df["Date"].str.strip(), format=DATE_FORMAT, errors="raise")
 
     for column in PRICE_COLUMNS:
-        df[column] = (
-            df[column]
-            .astype(str)
-            .str.replace(",", "", regex=False)
-            .str.strip()
-            .pipe(pd.to_numeric, errors="coerce")
-        )
+        cleaned = df[column].str.replace(",", "", regex=False).str.strip()
+        df[column] = pd.to_numeric(cleaned, errors="coerce")
 
-    return df.sort_values("Date").reset_index(drop=True)
+    df = df.sort_values("Date").reset_index(drop=True)
+    if validate:
+        validate_price_data(df)
+    return df
+
+
+def validate_price_data(df: pd.DataFrame) -> None:
+    """Raise ``ValueError`` listing every data problem that would bias the returns."""
+    problems = []
+
+    for column in ["Date"] + PRICE_COLUMNS:
+        n_missing = int(df[column].isna().sum())
+        if n_missing:
+            problems.append(f"{n_missing} missing or non-numeric value(s) in {column}")
+
+    n_duplicates = int(df.duplicated(subset=["Date"]).sum())
+    if n_duplicates:
+        problems.append(f"{n_duplicates} duplicate date(s)")
+
+    for column in PRICE_COLUMNS:
+        n_bad = int((df[column] <= 0).sum())
+        if n_bad:
+            problems.append(f"{n_bad} non-positive price(s) in {column}")
+
+    if problems:
+        raise ValueError("Price data failed validation: " + "; ".join(problems))
 
 
 def build_quality_checks(df: pd.DataFrame) -> pd.DataFrame:
@@ -90,7 +134,10 @@ def descriptive_statistics(returns: pd.DataFrame) -> pd.DataFrame:
 def run_adf_tests(returns: pd.DataFrame) -> pd.DataFrame:
     rows = []
     for column in RETURN_COLUMNS:
-        result = adfuller(returns[column].dropna().values, autolag="AIC")
+        with warnings.catch_warnings():
+            # statsmodels >= 0.15 announces a future change of return type
+            warnings.simplefilter("ignore", FutureWarning)
+            result = adfuller(returns[column].dropna().values, autolag="AIC")
         rows.append(
             {
                 "series": column,
@@ -155,6 +202,41 @@ def get_param(result, name: str) -> float:
     return float(result.params[name]) if name in result.params.index else np.nan
 
 
+def get_pvalue(result, name: str) -> float:
+    return float(result.pvalues[name]) if name in result.pvalues.index else np.nan
+
+
+def persistence(result, model_name: str) -> float:
+    """Volatility persistence of a fitted (1,1) model.
+
+    GARCH: alpha + beta. GJR-GARCH: alpha + beta + gamma / 2 (symmetric
+    innovations). EGARCH: beta, the autoregressive coefficient of log-variance.
+    """
+    alpha1 = get_param(result, "alpha[1]")
+    beta1 = get_param(result, "beta[1]")
+    if model_name.upper().startswith("EGARCH"):
+        return beta1
+    gamma1 = get_param(result, "gamma[1]")
+    return alpha1 + beta1 + (0.0 if np.isnan(gamma1) else gamma1 / 2.0)
+
+
+def ljung_box_arch_tests(result) -> dict[str, float]:
+    """Ljung-Box (10, 20 lags) on standardized and squared residuals, and ARCH-LM (10 lags)."""
+    residuals = result.std_resid.dropna()
+    lb_resid = acorr_ljungbox(residuals, lags=[10, 20], return_df=True)
+    lb_sq = acorr_ljungbox(residuals**2, lags=[10, 20], return_df=True)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", FutureWarning)
+        arch_lm = het_arch(residuals, nlags=10)
+    return {
+        "LB_resid_p10": float(lb_resid["lb_pvalue"].iloc[0]),
+        "LB_resid_p20": float(lb_resid["lb_pvalue"].iloc[1]),
+        "LB_sq_p10": float(lb_sq["lb_pvalue"].iloc[0]),
+        "LB_sq_p20": float(lb_sq["lb_pvalue"].iloc[1]),
+        "ARCH_LM_p": float(arch_lm[1]),
+    }
+
+
 def baseline_garch_summary(results: dict[tuple[str, str], object]) -> pd.DataFrame:
     rows = []
     for adr in ADR_COLUMNS:
@@ -182,12 +264,6 @@ def compare_models(results: dict[tuple[str, str], object]) -> pd.DataFrame:
     rows = []
 
     for (adr, model_name), result in results.items():
-        alpha1 = get_param(result, "alpha[1]")
-        beta1 = get_param(result, "beta[1]")
-        gamma1 = get_param(result, "gamma[1]")
-        nu = get_param(result, "nu")
-        persistence = alpha1 + beta1 if model_name in {"GARCH", "GJR"} else beta1
-
         rows.append(
             {
                 "ADR": adr,
@@ -196,15 +272,21 @@ def compare_models(results: dict[tuple[str, str], object]) -> pd.DataFrame:
                 "LogLik": float(result.loglikelihood),
                 "AIC": float(result.aic),
                 "BIC": float(result.bic),
-                "alpha1": alpha1,
-                "beta1": beta1,
-                "persistence": persistence,
-                "asym_gamma1": gamma1,
-                "nu": nu,
+                "alpha1": get_param(result, "alpha[1]"),
+                "beta1": get_param(result, "beta[1]"),
+                "persistence": persistence(result, model_name),
+                "asym_gamma1": get_param(result, "gamma[1]"),
+                "nu": get_param(result, "nu"),
                 "SP500_beta": get_param(result, "SP500"),
                 "USD_COP_gamma": get_param(result, "USD_COP"),
-                "SP500_pval": float(result.pvalues["SP500"]) if "SP500" in result.pvalues else np.nan,
-                "USD_COP_pval": float(result.pvalues["USD_COP"]) if "USD_COP" in result.pvalues else np.nan,
+                "SP500_pval": get_pvalue(result, "SP500"),
+                "USD_COP_pval": get_pvalue(result, "USD_COP"),
+                "Const": get_param(result, "Const"),
+                "Const_pval": get_pvalue(result, "Const"),
+                "omega": get_param(result, "omega"),
+                "omega_pval": get_pvalue(result, "omega"),
+                "alpha1_pval": get_pvalue(result, "alpha[1]"),
+                "beta1_pval": get_pvalue(result, "beta[1]"),
             }
         )
 
@@ -214,23 +296,7 @@ def compare_models(results: dict[tuple[str, str], object]) -> pd.DataFrame:
 def diagnostics_table(results: dict[tuple[str, str], object]) -> pd.DataFrame:
     rows = []
     for (adr, model_name), result in results.items():
-        residuals = result.std_resid.dropna()
-        residuals_sq = residuals**2
-        lb_resid = acorr_ljungbox(residuals, lags=[10, 20], return_df=True)
-        lb_sq = acorr_ljungbox(residuals_sq, lags=[10, 20], return_df=True)
-        arch_lm = het_arch(residuals, nlags=10)
-
-        rows.append(
-            {
-                "ADR": adr,
-                "Model": model_name,
-                "LB_resid_p10": float(lb_resid["lb_pvalue"].iloc[0]),
-                "LB_resid_p20": float(lb_resid["lb_pvalue"].iloc[1]),
-                "LB_sq_p10": float(lb_sq["lb_pvalue"].iloc[0]),
-                "LB_sq_p20": float(lb_sq["lb_pvalue"].iloc[1]),
-                "ARCH_LM_p": float(arch_lm[1]),
-            }
-        )
+        rows.append({"ADR": adr, "Model": model_name, **ljung_box_arch_tests(result)})
 
     return pd.DataFrame(rows).sort_values(["ADR", "Model"]).reset_index(drop=True)
 
@@ -260,16 +326,38 @@ def compute_rolling_metrics(returns: pd.DataFrame) -> tuple[pd.DataFrame, pd.Dat
     return rolling_corr, rolling_beta
 
 
-def detect_breaks(series: pd.Series, dates: pd.Series, penalty: int = 10) -> pd.DataFrame:
+def pelt_breakpoints(
+    values: np.ndarray,
+    penalty: float = BREAK_PENALTY,
+    cost: str = BREAK_COST,
+    jump: int = BREAK_JUMP,
+) -> list[int]:
+    """PELT segment end indices (1-based, exclusive); the last one is always ``len(values)``.
+
+    The penalty is in the units of the cost function, so for the ``l2`` cost it
+    depends on the scale of the series and is comparable only within a series.
+    """
+    signal = np.asarray(values, dtype=float).reshape(-1, 1)
+    return rpt.Pelt(model=cost, jump=jump).fit(signal).predict(pen=penalty)
+
+
+def detect_breaks(
+    series: pd.Series,
+    dates: pd.Series,
+    penalty: float = BREAK_PENALTY,
+    cost: str = BREAK_COST,
+    jump: int = BREAK_JUMP,
+) -> pd.DataFrame:
+    """Date each break by the last observation of the regime that ends there.
+
+    ``ruptures`` always returns the series length as a final marker; it is kept in
+    the table with ``is_terminal_marker=True`` and is not a structural break.
+    """
     clean = series.dropna().reset_index()
-    values = clean[series.name].to_numpy().reshape(-1, 1)
-    breakpoints = rpt.Pelt(model="l2").fit(values).predict(pen=penalty)
+    breakpoints = pelt_breakpoints(clean[series.name].to_numpy(), penalty, cost, jump)
 
     rows = []
     for breakpoint in breakpoints:
-        if breakpoint - 1 >= len(clean):
-            continue
-
         original_index = int(clean.loc[breakpoint - 1, "index"])
         rows.append(
             {
@@ -279,6 +367,8 @@ def detect_breaks(series: pd.Series, dates: pd.Series, penalty: int = 10) -> pd.
                 "break_date": pd.Timestamp(dates.loc[original_index]).date().isoformat(),
                 "is_terminal_marker": bool(breakpoint == len(clean)),
                 "penalty": penalty,
+                "cost": cost,
+                "jump": jump,
             }
         )
 
@@ -310,7 +400,7 @@ def save_price_levels(df: pd.DataFrame, figure_path: Path) -> None:
     axes[2].set_xlabel("Date")
 
     figure.tight_layout()
-    figure.savefig(figure_path, dpi=200, bbox_inches="tight")
+    figure.savefig(figure_path, dpi=FIGURE_DPI, bbox_inches="tight")
     plt.close(figure)
 
 
@@ -331,7 +421,7 @@ def save_conditional_volatility(
 
     axes[-1].set_xlabel("Date")
     figure.tight_layout()
-    figure.savefig(figure_path, dpi=200, bbox_inches="tight")
+    figure.savefig(figure_path, dpi=FIGURE_DPI, bbox_inches="tight")
     plt.close(figure)
 
 
@@ -356,7 +446,7 @@ def save_rolling_metrics(
     axes[1].legend()
 
     figure.tight_layout()
-    figure.savefig(figure_path, dpi=200, bbox_inches="tight")
+    figure.savefig(figure_path, dpi=FIGURE_DPI, bbox_inches="tight")
     plt.close(figure)
 
 
@@ -378,7 +468,7 @@ def save_break_plot(
     axis.legend()
 
     figure.tight_layout()
-    figure.savefig(figure_path, dpi=200, bbox_inches="tight")
+    figure.savefig(figure_path, dpi=FIGURE_DPI, bbox_inches="tight")
     plt.close(figure)
 
 

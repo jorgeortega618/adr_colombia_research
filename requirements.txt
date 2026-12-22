@@ -1,8 +1,13 @@
-arch
-statsmodels
-ruptures
-pandas
-yfinance
-seaborn
-matplotlib
-numpy
+# Analysis (python adr_pipeline.py, python adr_robustness.py)
+pandas>=2.2
+numpy>=1.26
+arch>=7.0
+statsmodels>=0.14
+ruptures>=1.1.9
+matplotlib>=3.8
+
+# Tests (python -m pytest)
+pytest>=8
+
+# Only for update_data.py (new snapshots from Yahoo Finance)
+# yfinance
