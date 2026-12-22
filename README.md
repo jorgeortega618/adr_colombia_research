@@ -1,45 +1,78 @@
-# Colombian ADRs vs S&P 500 and USD/COP: Volatility, Dynamic Dependence, and Structural Breaks
+# Colombian NYSE ADRs: conditional volatility, dynamic dependence and structural breaks
 
-## 📌 Project Overview & Current Analysis
+Code and data for the study of the three Colombian ADRs listed on the NYSE, Ecopetrol (EC),
+Grupo Aval (AVAL) and Bancolombia (CIB), against the S&P 500 (`^GSPC`) and the USD/COP exchange
+rate (`COP=X`), with daily data from 1 February 2016 to 27 January 2026 (2,509 daily log returns).
 
-This repository contains an end-to-end financial time-series pipeline analyzing the risk regimes and market integration of three major Colombian American Depositary Receipts (ADRs) trading on the NYSE: **Ecopetrol (EC)**, **Grupo Aval (AVAL)**, and **Bancolombia (CIB)**.
+## What is in the repository
 
-The analysis is structured around evaluating continuous daily data (10 trading years: Feb 2016 – Jan 2026) against two major macroeconomic factors:
-1. The **S&P 500 Index (`^GSPC`)** 
-2. The **USD/COP Exchange Rate (`COP=X`)**
+| Path | Purpose |
+|---|---|
+| `adr_prices_daily.csv` | Frozen price snapshot used in the manuscript. Do not overwrite it. |
+| `adr_colombia_2026.ipynb` | Notebook submitted with the manuscript; kept as the record of that analysis. |
+| `adr_pipeline.py`, `src/adr_research/pipeline.py` | Baseline analysis: the specification reported in the manuscript. |
+| `adr_robustness.py`, `src/adr_research/robustness.py` | Robustness checks around the baseline. |
+| `update_data.py` | Downloads a new, dated snapshot from Yahoo Finance (never touches the frozen file). |
+| `outputs/` | Tables and figures of the baseline; `outputs/robustness/` for the robustness checks. |
+| `tests/` | Regression tests: the baseline must reproduce the manuscript figures. |
+| `docs/contribution_matrix.md` | Positioning of the study against the literature. |
 
-### Current Empirical Pipeline (`adr_colombia_2026.ipynb`)
-1. **Data Ingestion & Distribution Testing:** Calculation of stationary log returns (confirmed via ADF tests) and empirical moments for EC, AVAL, CIB, S&P 500, and USD/COP.
-2. **Conditional Volatility Modeling:** Rigorous estimation of baseline risk using univariate ARX-GARCH models. Specifically, it tests symmetric `GARCH(1,1)` alongside asymmetric `EGARCH(1,1)` and `GJR-GARCH(1,1)` specifications using a Student's $t$ error distribution. Both the S&P 500 and the exchange rate are parameterized as exogenous regressors in the mean equation.
-3. **Model Selection & Adequacy:** Goodness-of-fit evaluated via Bayesian Information Criterion (BIC), supported by post-estimation Ljung-Box and ARCH-LM residual diagnostics.
-4. **Time-Varying Beta & Break Detection:** Observation of shifting systemic risk profiles via 252-day (1-year) rolling regressions and rolling correlations, coupled with endogenous identification of multiple breakpoint epochs using the PELT (Pruned Exact Linear Time) algorithm.
+## How to run
 
----
+```bash
+pip install -r requirements.txt          # or requirements-lock.txt for the exact tested versions
+python adr_pipeline.py                   # baseline, a few seconds  -> outputs/tables, outputs/figures
+python adr_robustness.py                 # robustness, a few minutes -> outputs/robustness/
+python adr_robustness.py --no-alternative-cost   # skips the slow rbf-cost break search
+python adr_robustness.py --freq weekly   # weekly returns -> outputs/robustness_weekly/
+python -m pytest                         # checks the baseline against the manuscript
+```
 
-## 🚀 Implementation Plan: Top-Tier Academic Journal Upgrades
+## Baseline specification
 
-To elevate the credibility of the research methodologies to standard expectations for high-impact applied and international finance journals, the following upgrades are planned to be executed in a new, self-contained `adr_robustness.py` script and its corresponding outputs.
+- Daily log returns; percentage units for the volatility models.
+- Mean equation: constant + S&P 500 return + USD/COP return, no autoregressive lags.
+- Variance candidates: GARCH(1,1), EGARCH(1,1) and GJR-GARCH(1,1), Student-t innovations.
+  The EGARCH candidate is the symmetric form, without a leverage term.
+- Selection by BIC among converged models: GARCH(1,1) for EC and CIB, EGARCH(1,1) for AVAL.
+- Diagnostics: Ljung-Box (10 and 20 lags) on standardized and squared standardized residuals, ARCH-LM (10 lags).
+- Rolling correlation and one-factor beta against the S&P 500 over 252 trading days.
+- Breakpoints on EC's rolling beta: PELT, least-squares (`l2`) cost, penalty 10, 5-observation search grid.
+  Each break is dated by the last observation of the regime that ends. The end-of-sample marker that
+  `ruptures` returns is flagged in `ec_breaks.csv` and is not a break.
 
-### 1. Robust Multivariate Rolling Betas
-Moving beyond simple S&P 500 covariance, the dynamic beta estimation will be expanded to a true multivariate rolling regression to condition systemic risk strictly on exchange-rate volatility:
-> $R_{i,t} = \alpha_t + \beta_t R_{SP500,t} + \gamma_t R_{USD/COP,t} + \epsilon_t$
-- Computed via `statsmodels.regression.rolling.RollingOLS`.
-- Structural break parameters will be extracted across *all three* ADRs (EC/AVAL/CIB) on this new conditional $\beta_t$ series.
+The data loader stops on missing values, duplicate dates or non-positive prices.
 
-### 2. Formalization of Break Methodology Settings
-Journal referees consistently request sensitivity parameters surrounding endogenous structural breaks. We will test:
-- **Penalty parameters (PELT):** Sensitivity distributions reporting breakpoints under varying strictness assumptions (`pen` = 5, 10, 20).
-- **Issuer Consistency:** Checking whether breakpoints manifest simultaneously across the varied sectors (Ecopetrol vs Banking block). 
+## Robustness checks
 
-### 3. Comprehensive Robustness Package
-Methodological variations to ensure findings aren't artifacts of a specific statistical window or distribution:
-- **Estimation Frequencies:** Compare baseline results modeling aggregated weekly returns vs daily frequencies.
-- **Varying Lookback Windows:** Re-estimate rolling parameters over 126-day (6 months), 252-day (1 year), and 504-day (2 years) horizons.
-- **Distributional Flexibility:** Ensure the optimal `GJR-GARCH` or `EGARCH` fits hold up strongly when contrasted against standard Normal assumptions versus generalized error components.
-- **Solving EC Architectures:** Directly tackle and resolve the residual ARCH diagnostic failure found in Ecopetrol by testing higher-order `GARCH(2,1)`/`EGARCH(2,1)` conditional matrices, framing the previous failure structurally as evidence for regime-switching.
+`outputs/robustness/tables/` answers three questions.
 
-### 4. Contribution Matrix (Literature Positioning)
-In addition to the econometrical upgrades, the repository will contain a unified table (`contribution_matrix.md`) mapping the original scope of the thesis against prevalent literature. This enforces a clear "Colombian market specificity + Energy vs Banking heterogeneity + FX joint dependence" narrative, ready to be dropped into the master's thesis or the introduction logic of the manuscript.
+1. **Does USD/COP change the rolling S&P 500 beta?** (`rolling_two_factor_summary.csv`)
+   With the 252-day window the two-factor beta differs from the one-factor beta by 0.012 to 0.017 on
+   average across the three ADRs (largest gap 0.14).
+2. **How sensitive are the breakpoints?** (`break_sensitivity.csv`, `break_consensus.csv`)
+   For EC's 252-day beta with the `l2` cost, penalties 3, 5, 8, 10, 12, 15 and 20 give 9, 7, 5, 5, 4, 1 and 1
+   breaks. Searching every observation instead of every fifth leaves the counts unchanged and, at penalty
+   10, moves three of the five dates by one to four days. The `rbf` cost gives between 10 and 23 breaks over the same penalties.
+   Penalties are in the units of the cost function, so they are comparable only within one series.
+3. **Does the volatility choice survive a wider candidate set?** (`volatility_grid.csv`,
+   `volatility_grid_highlights.csv`) 126 candidates: seven variance models, with and without an AR(1)
+   mean term, under normal, Student-t and GED innovations; all converge.
+   - EC and CIB: GARCH(1,1) with Student-t and no AR term has the lowest BIC, as in the baseline.
+   - AVAL: symmetric EGARCH(1,1) with Student-t has the lowest BIC, and adding an AR(1) term lowers it further
+     (9815.9 against 9834.2) and raises the Ljung-Box p-value at 10 lags from 0.014 to 0.066.
+   - EC: the lowest-BIC model keeps significant ARCH effects (ARCH-LM p = 0.002). Fifteen of the 42 EC
+     candidates remove them; the best of these by BIC is GARCH(1,2) with GED innovations (BIC 10845.2
+     against 10810.6).
 
----
-*Generated by Antigravity.*
+Rolling statistics overlap by construction, so a shock enters and leaves the window as a step. Breaks
+detected on a rolling series are a description of that series, not a test for change points in the
+underlying return process.
+
+## Data notes
+
+- Source: Yahoo Finance. The frozen file stores prices with two decimals; for AVAL, 8.6% of daily returns
+  are exactly zero.
+- `update_data.py` writes `data/adr_prices_<end date>.csv` with adjusted closes and keeps only dates on which
+  all five series have a price. It needs `yfinance` and has not been run against the live service in this
+  version; its column handling is covered by tests with simulated downloads.

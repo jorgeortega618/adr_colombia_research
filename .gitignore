@@ -1,0 +1,9 @@
+__pycache__/
+.ipynb_checkpoints/
+*.pyc
+~$*.docx
+.quarto-cache/
+.xdg-cache/
+.xdg-config/
+.pytest_cache/
+outputs/robustness*/tables/rolling_two_factor.csv
