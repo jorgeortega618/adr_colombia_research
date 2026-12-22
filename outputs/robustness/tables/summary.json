@@ -1,6 +1,7 @@
 {
   "frequency": "daily",
-  "observations": 2509,
+  "fx_lead": 1,
+  "observations": 2508,
   "windows": [
     126,
     252,

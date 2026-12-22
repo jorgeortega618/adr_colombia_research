@@ -48,8 +48,22 @@ def test_weekly_windows_are_converted_to_weeks():
     assert robustness.windows_for_frequency((126, 252, 504), "weekly") == [25, 50, 101]
 
 
+def aligned_returns():
+    prices = pipeline.align_exchange_rate(pipeline.load_price_data(ROOT / "adr_prices_daily.csv"))
+    return pipeline.compute_log_returns(prices)
+
+
+def test_alignment_pairs_each_close_with_the_next_usd_cop_quote():
+    raw = pipeline.load_price_data(ROOT / "adr_prices_daily.csv")
+    aligned = pipeline.align_exchange_rate(raw)
+    assert len(aligned) == len(raw) - 1
+    assert aligned["COP=X"].iloc[0] == raw["COP=X"].iloc[1]
+    assert aligned["EC"].iloc[0] == raw["EC"].iloc[0]
+    assert pipeline.align_exchange_rate(raw, lead=0).equals(raw)
+
+
 def test_two_factor_rolling_matches_direct_ols():
-    returns = pipeline.compute_log_returns(pipeline.load_price_data(ROOT / "adr_prices_daily.csv"))
+    returns = aligned_returns()
     rolling = robustness.rolling_two_factor(returns, [252])
     last = rolling[rolling["ADR"] == "EC"].iloc[-1]
     window = returns.tail(252)
@@ -57,11 +71,13 @@ def test_two_factor_rolling_matches_direct_ols():
     coefficients = np.linalg.lstsq(design, window["EC"].to_numpy(), rcond=None)[0]
     assert last["beta_sp500"] == pytest.approx(coefficients[1], abs=1e-8)
     assert last["gamma_fx"] == pytest.approx(coefficients[2], abs=1e-8)
-    assert last["beta_sp500_one_factor"] == pytest.approx(0.8655, abs=5e-4)
+    assert last["beta_sp500_one_factor"] == pytest.approx(
+        window["EC"].cov(window["SP500"]) / window["SP500"].var(), abs=1e-10
+    )
 
 
 def test_break_sensitivity_reproduces_baseline_and_drops_terminal_marker():
-    returns = pipeline.compute_log_returns(pipeline.load_price_data(ROOT / "adr_prices_daily.csv"))
+    returns = aligned_returns()
     rolling = robustness.rolling_two_factor(returns, [252])
     table = robustness.break_sensitivity(rolling[rolling["ADR"] == "EC"], [10, 15], measures=("beta_sp500_one_factor",))
     by_penalty = table.set_index("penalty")
@@ -112,3 +128,37 @@ def test_update_never_overwrites_without_force(tmp_path):
         update_data.resolve_output(existing, "2026-01-28", force=False)
     assert update_data.resolve_output(existing, "2026-01-28", force=True) == existing
     assert update_data.resolve_output(None, "2026-01-28", force=False).name == "adr_prices_20260128.csv"
+
+
+def _aligned_percent_returns():
+    raw = pipeline.load_price_data(ROOT / "adr_prices_daily.csv")
+    return pipeline.returns_in_percent(pipeline.compute_log_returns(pipeline.align_exchange_rate(raw)))
+
+
+def test_subperiods_split_the_sample_around_the_crash():
+    table = robustness.subperiod_coefficients(_aligned_percent_returns()).set_index(["ADR", "period"])
+    counts = table.loc["EC", "n_obs"]
+    assert counts["before the crash"] + counts["crash"] + counts["after the crash"] == counts["full sample"] == 2508
+    assert counts["crash"] == 48 and counts["full sample without the crash"] == 2460
+    # exposure to the S&P 500 is lower, and to USD/COP larger, after the crash than before it
+    for adr in pipeline.ADR_COLUMNS:
+        assert table.loc[(adr, "after the crash"), "SP500_beta"] < table.loc[(adr, "before the crash"), "SP500_beta"]
+        assert table.loc[(adr, "after the crash"), "USD_COP_gamma"] < table.loc[(adr, "before the crash"), "USD_COP_gamma"] < 0
+    assert table.loc[("EC", "before the crash"), "SP500_beta"] == pytest.approx(1.2551, abs=2e-4)
+    assert table.loc[("EC", "after the crash"), "SP500_beta"] == pytest.approx(0.7314, abs=2e-4)
+
+
+def test_stability_is_tested_with_and_without_the_crash():
+    table = robustness.stability_with_and_without_crash(_aligned_percent_returns(), replications=49)
+    assert table["sample"].tolist() == ["full"] * 3 + ["without 2020-02-24 to 2020-04-30"] * 3
+    assert table["n_obs"].tolist() == [2508] * 3 + [2460] * 3
+    assert table.loc[0, "sup_F"] == pytest.approx(31.153, abs=2e-3)
+    assert table.loc[3, "sup_F"] == pytest.approx(25.403, abs=2e-3)
+
+
+def test_ar1_comparison_uses_a_common_sample():
+    table = robustness.ar1_common_sample(_aligned_percent_returns())
+    assert set(table["n_obs"]) == {2507}
+    aval = table[table["ADR"] == "AVAL"].set_index("mean_ar_lags")
+    assert aval.loc[1, "BIC"] < aval.loc[0, "BIC"]
+    assert aval.loc[1, "ar1"] == pytest.approx(-0.0762, abs=5e-4)
