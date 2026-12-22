@@ -1,0 +1,27 @@
+{
+  "frequency": "daily",
+  "observations": 2509,
+  "windows": [
+    126,
+    252,
+    504
+  ],
+  "penalties": [
+    3,
+    5,
+    8,
+    10,
+    12,
+    15,
+    20
+  ],
+  "break_cost": "l2",
+  "alternative_cost": "rbf",
+  "lowest_BIC": {
+    "EC": "GARCH(1,1) / t / AR lags=0",
+    "AVAL": "EGARCH(1,1) / t / AR lags=1",
+    "CIB": "GARCH(1,1) / t / AR lags=0"
+  },
+  "candidates_estimated": 126,
+  "candidates_not_converged": 0
+}

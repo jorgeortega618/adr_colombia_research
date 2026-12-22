@@ -1,0 +1,17 @@
+check,value
+missing_Date,0
+missing_EC,0
+missing_AVAL,0
+missing_CIB,0
+missing_^GSPC,0
+missing_COP=X,0
+duplicate_dates,0
+dates_sorted,True
+date_min,2016-02-01
+date_max,2026-01-27
+price_rows,2510
+non_positive_EC,0
+non_positive_AVAL,0
+non_positive_CIB,0
+non_positive_^GSPC,0
+non_positive_COP=X,0

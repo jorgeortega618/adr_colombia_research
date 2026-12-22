@@ -1,0 +1,7 @@
+ADR,break_index_clean,original_index,break_date,is_terminal_marker,penalty,cost,jump
+EC,135,385,2017-08-11,False,10,l2,5
+EC,565,815,2019-04-30,False,10,l2,5
+EC,1095,1345,2021-06-08,False,10,l2,5
+EC,1260,1510,2022-02-01,False,10,l2,5
+EC,1435,1685,2022-10-12,False,10,l2,5
+EC,2258,2508,2026-01-27,True,10,l2,5
