@@ -21,7 +21,10 @@ def run(tmp_path_factory):
 
 def test_sample(run):
     summary, _, _ = run
-    assert summary["sample"] == {"price_rows": 2510, "return_rows": 2509, "start_date": "2016-02-01", "end_date": "2026-01-27"}
+    # one session is lost when the USD/COP quote is aligned with the NYSE close
+    assert summary["fx_lead"] == 1
+    assert summary["sample"] == {"price_rows": 2509, "return_rows": 2508, "start_date": "2016-02-01", "end_date": "2026-01-26",
+                                 "file_price_rows": 2510, "file_end_date": "2026-01-27"}
     assert summary["stationary_series"] == ["EC", "AVAL", "CIB", "SP500", "USD_COP"]
 
 
@@ -33,10 +36,30 @@ def test_selected_models_and_breaks(run):
 
 # ADR, model, BIC, S&P 500 beta, USD/COP gamma, alpha1, beta1, nu, ARCH-LM p
 MANUSCRIPT = [
-    ("EC", "GARCH", 10810.61, 0.9587, -0.0547, 0.0607, 0.9164, 6.1341, 0.0016),
-    ("AVAL", "EGARCH", 9834.17, 0.6005, -0.1127, 0.1928, 0.9679, 5.4248, 0.1094),
-    ("CIB", "GARCH", 9975.10, 0.8021, -0.0880, 0.1158, 0.7912, 5.0913, 0.4480),
+    ("EC", "GARCH", 10668.75, 0.8685, -0.4601, 0.0647, 0.9104, 6.2858, 0.0167),
+    ("AVAL", "EGARCH", 9669.85, 0.5254, -0.3964, 0.2082, 0.9630, 5.3187, 0.3433),
+    ("CIB", "GARCH", 9799.49, 0.7083, -0.4376, 0.1512, 0.6930, 4.8658, 0.5306),
 ]
+
+
+def test_same_day_quote_reproduces_first_submission(tmp_path):
+    """With no alignment the pipeline returns the figures of the first submitted version."""
+    summary = pipeline.run_pipeline(DATA, tmp_path, fx_lead=0)
+    best = pd.read_csv(tmp_path / "tables" / "best_models.csv").set_index("ADR")
+    assert summary["sample"]["return_rows"] == 2509
+    assert best.loc["EC", "USD_COP_gamma"] == pytest.approx(-0.0547, abs=5e-4)
+    assert best.loc["AVAL", "USD_COP_gamma"] == pytest.approx(-0.1127, abs=5e-4)
+    assert best.loc["CIB", "USD_COP_gamma"] == pytest.approx(-0.0880, abs=5e-4)
+
+
+def test_exchange_rate_timing(run):
+    """The USD/COP quote dated t+1 is the one that moves with the NYSE close of t."""
+    _, tables, _ = run
+    timing = tables["fx_timing"].set_index("series")
+    assert timing.loc["SP500", "usd_cop_dated_t+0"] == pytest.approx(-0.003, abs=2e-3)
+    assert timing.loc["SP500", "usd_cop_dated_t+1"] == pytest.approx(-0.245, abs=2e-3)
+    for adr in ("EC", "AVAL", "CIB"):
+        assert abs(timing.loc[adr, "usd_cop_dated_t+1"]) > 4 * abs(timing.loc[adr, "usd_cop_dated_t+0"])
 
 
 @pytest.mark.parametrize("adr, model, bic, beta, gamma, alpha1, beta1, nu, arch_lm", MANUSCRIPT)
@@ -64,7 +87,7 @@ def test_terminal_marker_is_not_reported_as_break(run):
     summary, tables, _ = run
     breaks = tables["ec_breaks"]
     assert breaks["is_terminal_marker"].sum() == 1
-    assert "2026-01-27" not in summary["ec_break_dates"]
+    assert "2026-01-26" not in summary["ec_break_dates"]
 
 
 def test_figures_written(run):
